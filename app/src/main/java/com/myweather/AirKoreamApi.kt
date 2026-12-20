@@ -4,6 +4,8 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.GET
 import retrofit2.http.Query
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 // 에어코리아 실시간 측정정보 응답 DTO
 data class AirKoreaResponse(
@@ -64,4 +66,13 @@ fun dustGradeToText(grade: String?): String = when (grade) {
     "3" -> "나쁨"
     "4" -> "매우나쁨"
     else -> "정보없음"
+}
+
+// 5. 에어코리아 기준 시각 계산 (매시 정각 측정, 20분 버퍼 적용)
+fun getAirKoreaBaseKey(): String {
+    var now = LocalDateTime.now()
+    if (now.minute < 20) {
+        now = now.minusHours(1)
+    }
+    return now.format(DateTimeFormatter.ofPattern("yyyyMMdd HH00"))
 }

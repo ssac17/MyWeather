@@ -21,14 +21,17 @@ android {
             useSupportLibrary = true
         }
 
-        //local.properties 사용 설정
+        // local.properties에 숨겨둔 API 키를 BuildConfig로 불러오는 설정
         val localProperties = Properties()
         val localPropertiesFile = rootProject.file("local.properties")
         if (localPropertiesFile.exists()) {
             localPropertiesFile.inputStream().use { localProperties.load(it) }
         }
+        // 기상청 단기/초단기예보 API 키
         buildConfigField("String", "KMA_API_KEY", "\"${localProperties.getProperty("KMA_API_KEY", "")}\"")
+        // 에어코리아 미세먼지 API 키
         buildConfigField("String", "AIRKOREA_API_KEY", "\"${localProperties.getProperty("AIRKOREA_API_KEY", "")}\"")
+        // 기상청 중기예보 API 키
         buildConfigField("String", "MID_KMA_API_KEY", "\"${localProperties.getProperty("MID_KMA_API_KEY") ?: ""}\"")
     }
 
@@ -50,6 +53,7 @@ android {
     }
     buildFeatures {
         compose = true
+        // BuildConfig.KMA_API_KEY 등을 코드에서 쓸 수 있게 활성화
         buildConfig = true
     }
     composeOptions {
@@ -71,6 +75,7 @@ dependencies {
     implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
+    // Material 3 UI 컴포넌트 (libs.versions.toml에서 1.3.1로 올려서 PullToRefreshBox 포함)
     implementation(libs.androidx.material3)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
@@ -80,20 +85,17 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 
-    // 네트워크 & JSON (Retrofit + Gson)
+    // 네트워크 통신 & JSON 파싱 (기상청·에어코리아 API 호출용 Retrofit + Gson)
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.gson)
 
-    // 백그라운드 주기 작업 (WorkManager)
+    // 백그라운드 주기 작업 (앱이 꺼져 있어도 1시간마다 날씨 체크하는 WorkManager)
     implementation(libs.androidx.work.runtime.ktx)
 
-    // 홈 화면 위젯 (Jetpack Glance)
+    // 홈 화면 위젯 제작용 (Jetpack Glance + 위젯용 Material 3 테마)
     implementation(libs.androidx.glance.appwidget)
     implementation(libs.androidx.glance.material3)
 
-    // 위젯·백그라운드 데이터 공유용 (DataStore)
+    // 앱·백그라운드·위젯 간 최신 날씨 데이터 및 마지막 호출 시각 공유용 (DataStore)
     implementation(libs.androidx.datastore.preferences)
-
-    // material3 최신 안정 버전 (PullToRefreshBox 포함)
-    implementation("androidx.compose.material3:material3:1.3.1")
 }

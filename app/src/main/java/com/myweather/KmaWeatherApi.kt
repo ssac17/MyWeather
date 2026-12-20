@@ -236,13 +236,16 @@ fun getVilageBaseDateTime(): Pair<String, String> {
     return dateStr to timeStr
 }
 
-// 4. 중기예보 발표 시각 계산 (매일 06시, 18시 발표)
+// 4. 중기예보 발표 시각 계산 (매일 06시, 18시 발표 + 10분 버퍼 적용)
 fun getMidTmFc(): String {
     val now = LocalDateTime.now()
     val fmt = DateTimeFormatter.ofPattern("yyyyMMdd")
+    val after0610 = now.hour > 6 || (now.hour == 6 && now.minute >= 10)
+    val after1810 = now.hour > 18 || (now.hour == 18 && now.minute >= 10)
+
     return when {
-        now.hour >= 18 -> "${now.format(fmt)}1800"
-        now.hour >= 6 -> "${now.format(fmt)}0600"
+        after1810 -> "${now.format(fmt)}1800"
+        after0610 -> "${now.format(fmt)}0600"
         else -> "${now.minusDays(1).format(fmt)}1800"
     }
 }
