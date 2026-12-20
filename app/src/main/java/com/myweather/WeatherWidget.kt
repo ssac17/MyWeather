@@ -35,6 +35,7 @@ class WeatherWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val temp = WeatherCache.getString(context, WeatherCacheKeys.TEMP) ?: "--"
         val pty = WeatherCache.getString(context, WeatherCacheKeys.PTY) ?: "강수 없음 ☀️"
+        val dongName = WeatherCache.getString(context, WeatherCacheKeys.DONG_NAME) ?: "내 위치"
 
         val now = LocalDateTime.now()
         val isDay = now.hour in 6..17
@@ -45,6 +46,7 @@ class WeatherWidget : GlanceAppWidget() {
             WeatherWidgetContent(
                 temp = temp,
                 pty = pty,
+                dongName = dongName,
                 dateText = dateText,
                 timeText = timeText,
                 isDay = isDay
@@ -57,6 +59,7 @@ class WeatherWidget : GlanceAppWidget() {
 private fun WeatherWidgetContent(
     temp: String,
     pty: String,
+    dongName: String,
     dateText: String,
     timeText: String,
     isDay: Boolean
@@ -76,7 +79,7 @@ private fun WeatherWidgetContent(
         Column(
             modifier = GlanceModifier.fillMaxSize()
         ) {
-            // 1. 상단: 왼쪽 (기온 + 위치) / 오른쪽 (큰 날씨 아이콘)
+            // 1. 상단: 왼쪽 (기온 + 실제 동네 이름) / 오른쪽 (큰 날씨 아이콘)
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top
@@ -86,13 +89,13 @@ private fun WeatherWidgetContent(
                         text = "${temp}°",
                         style = TextStyle(
                             color = ColorProvider(Color.White),
-                            fontSize = 50.sp,
+                            fontSize = 36.sp,
                             fontWeight = FontWeight.Bold
                         )
                     )
                     Spacer(modifier = GlanceModifier.height(2.dp))
                     Text(
-                        text = "📍 중화동",
+                        text = "📍 $dongName",
                         style = TextStyle(
                             color = ColorProvider(Color.White.copy(alpha = 0.92f)),
                             fontSize = 13.sp,

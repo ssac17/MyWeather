@@ -17,6 +17,11 @@ object WeatherCacheKeys {
     val LAST_VILAGE_KEY = stringPreferencesKey("last_vilage_key")
     val LAST_MID_KEY = stringPreferencesKey("last_mid_key")
 
+    // 위치 캐시 (GPS)
+    val NX = stringPreferencesKey("nx")
+    val NY = stringPreferencesKey("ny")
+    val DONG_NAME = stringPreferencesKey("dong_name")
+
     // 위젯/앱에서 바로 꺼내 쓸 요약 캐시 데이터
     val TEMP = stringPreferencesKey("temp")
     val HUMIDITY = stringPreferencesKey("humidity")
@@ -37,6 +42,19 @@ object WeatherCache {
 
     suspend fun getString(context: Context, key: Preferences.Key<String>): String? {
         return context.weatherDataStore.data.first()[key]
+    }
+
+    suspend fun saveLocation(
+        context: Context,
+        nx: Int,
+        ny: Int,
+        dongName: String
+    ) {
+        context.weatherDataStore.edit { prefs ->
+            prefs[WeatherCacheKeys.NX] = nx.toString()
+            prefs[WeatherCacheKeys.NY] = ny.toString()
+            prefs[WeatherCacheKeys.DONG_NAME] = dongName
+        }
     }
 
     suspend fun saveNcst(

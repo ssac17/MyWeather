@@ -118,7 +118,7 @@ data class DailyForecast(
 
 // --- Retrofit API 인터페이스 ---
 interface KmaWeatherApiService {
-    // 1. 초단기실황조회 (서울 중화동 격자: nx=61, ny=128)
+    // 1. 초단기실황조회
     @GET("1360000/VilageFcstInfoService_2.0/getUltraSrtNcst")
     suspend fun getUltraSrtNcst(
         @Query("serviceKey", encoded = true) serviceKey: String = BuildConfig.KMA_API_KEY,
@@ -127,8 +127,8 @@ interface KmaWeatherApiService {
         @Query("dataType") dataType: String = "JSON",
         @Query("base_date") baseDate: String,
         @Query("base_time") baseTime: String,
-        @Query("nx") nx: Int = 61,
-        @Query("ny") ny: Int = 128
+        @Query("nx") nx: Int,
+        @Query("ny") ny: Int
     ): KmaWeatherResponse
 
     // 2. 초단기예보조회
@@ -140,8 +140,8 @@ interface KmaWeatherApiService {
         @Query("dataType") dataType: String = "JSON",
         @Query("base_date") baseDate: String,
         @Query("base_time") baseTime: String,
-        @Query("nx") nx: Int = 61,
-        @Query("ny") ny: Int = 128
+        @Query("nx") nx: Int,
+        @Query("ny") ny: Int
     ): KmaFcstResponse
 
     // 3. 단기예보조회 (48시간 그래프 + 오늘~모레)
@@ -153,29 +153,29 @@ interface KmaWeatherApiService {
         @Query("dataType") dataType: String = "JSON",
         @Query("base_date") baseDate: String,
         @Query("base_time") baseTime: String,
-        @Query("nx") nx: Int = 61,
-        @Query("ny") ny: Int = 128
+        @Query("nx") nx: Int,
+        @Query("ny") ny: Int
     ): KmaFcstResponse
 
-    // 4. 중기기온조회 (서울 regId: 11B10101) -> MID_KMA_API_KEY 사용
+    // 4. 중기기온조회 -> MID_KMA_API_KEY 사용
     @GET("1360000/MidFcstInfoService/getMidTa")
     suspend fun getMidTa(
         @Query("serviceKey", encoded = true) serviceKey: String = BuildConfig.MID_KMA_API_KEY,
         @Query("numOfRows") numOfRows: Int = 10,
         @Query("pageNo") pageNo: Int = 1,
         @Query("dataType") dataType: String = "JSON",
-        @Query("regId") regId: String = "11B10101",
+        @Query("regId") regId: String,
         @Query("tmFc") tmFc: String
     ): MidTaResponse
 
-    // 5. 중기육상예보조회 (서울·인천·경기도 regId: 11B00000) -> MID_KMA_API_KEY 사용
+    // 5. 중기육상예보조회 -> MID_KMA_API_KEY 사용
     @GET("1360000/MidFcstInfoService/getMidLandFcst")
     suspend fun getMidLandFcst(
         @Query("serviceKey", encoded = true) serviceKey: String = BuildConfig.MID_KMA_API_KEY,
         @Query("numOfRows") numOfRows: Int = 10,
         @Query("pageNo") pageNo: Int = 1,
         @Query("dataType") dataType: String = "JSON",
-        @Query("regId") regId: String = "11B00000",
+        @Query("regId") regId: String,
         @Query("tmFc") tmFc: String
     ): MidLandResponse
 }

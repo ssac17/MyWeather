@@ -5,6 +5,16 @@ plugins {
     alias(libs.plugins.jetbrains.kotlin.android)
 }
 
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+val kmaApiKey = localProps.getProperty("KMA_API_KEY") ?: ""
+val airKoreaApiKey = localProps.getProperty("AIRKOREA_API_KEY") ?: ""
+val midKmaApiKey = localProps.getProperty("MID_KMA_API_KEY") ?: ""
+
 android {
     namespace = "com.myweather"
     compileSdk = 34
@@ -27,12 +37,9 @@ android {
         if (localPropertiesFile.exists()) {
             localPropertiesFile.inputStream().use { localProperties.load(it) }
         }
-        // 기상청 단기/초단기예보 API 키
-        buildConfigField("String", "KMA_API_KEY", "\"${localProperties.getProperty("KMA_API_KEY", "")}\"")
-        // 에어코리아 미세먼지 API 키
-        buildConfigField("String", "AIRKOREA_API_KEY", "\"${localProperties.getProperty("AIRKOREA_API_KEY", "")}\"")
-        // 기상청 중기예보 API 키
-        buildConfigField("String", "MID_KMA_API_KEY", "\"${localProperties.getProperty("MID_KMA_API_KEY") ?: ""}\"")
+        buildConfigField("String", "KMA_API_KEY", "\"$kmaApiKey\"")
+        buildConfigField("String", "AIRKOREA_API_KEY", "\"$airKoreaApiKey\"")
+        buildConfigField("String", "MID_KMA_API_KEY", "\"$midKmaApiKey\"")
     }
 
     buildTypes {
@@ -98,4 +105,6 @@ dependencies {
 
     // 앱·백그라운드·위젯 간 최신 날씨 데이터 및 마지막 호출 시각 공유용 (DataStore)
     implementation(libs.androidx.datastore.preferences)
+    // 위치정보 가져오기
+    implementation(libs.play.services.location)
 }

@@ -1,11 +1,14 @@
 package com.myweather
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -32,12 +35,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.glance.appwidget.updateAll
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
@@ -49,6 +55,7 @@ import kotlin.math.roundToInt
 
 // 화면에 뿌려줄 정리된 상태 데이터
 data class WeatherUiState(
+    val dongName: String = "내 위치",
     val temp: String = "--",
     val humidity: String = "--",
     val windSpeed: String = "--",
@@ -73,15 +80,17 @@ data class GraphHourlyItem(
     val isNewDay: Boolean = false // 날짜 바뀜 여부
 )
 
+private data class Quadruple<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-
-        // Android 13 이상 알림 권한 요청
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
-        }
 
         // 백그라운드 1시간 주기 날씨 갱신 예약
         scheduleWeatherWorker()
@@ -136,22 +145,167 @@ fun WeatherScreen() {
         currentHour = LocalTime.now().hour
         scope.launch {
             try {
+                // 0. GPS 현재 위치 획득 (유효 격자 범위 밖이거나 실패하면 캐시 -> 기본값 61/128)
+                val cachedDong = WeatherCache.getString(context, WeatherCacheKeys.DONG_NAME)
+                if (!cachedDong.isNullOrBlank()) {
+                    uiState = uiState.copy(dongName = cachedDong)
+                }
+
+                val hasFine = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+                val hasCoarse = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_COARSE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+
+                val currentLoc = if (hasFine || hasCoarse) {
+                    try {
+                        LocationHelper.getCurrentLocation(context)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                val isValidGrid = currentLoc != null &&
+                        currentLoc.nx in 1..149 &&
+                        currentLoc.ny in 1..253
+
+                if (isValidGrid && currentLoc != null) {
+                    WeatherCache.saveLocation(
+                        context = context,
+                        nx = currentLoc.nx,
+                        ny = currentLoc.ny,
+                        dongName = currentLoc.dongName
+                    )
+                }
+
+                val nx = if (isValidGrid) {
+                    currentLoc!!.nx
+                } else {
+                    WeatherCache.getString(context, WeatherCacheKeys.NX)
+                        ?.toIntOrNull()
+                        ?.takeIf { it in 1..149 }
+                        ?: 61
+                }
+                val ny = if (isValidGrid) {
+                    currentLoc!!.ny
+                } else {
+                    WeatherCache.getString(context, WeatherCacheKeys.NY)
+                        ?.toIntOrNull()
+                        ?.takeIf { it in 1..253 }
+                        ?: 128
+                }
+                val dongName = if (isValidGrid) {
+                    currentLoc!!.dongName
+                } else {
+                    cachedDong ?: "서울 중랑구"
+                }
+
                 val (baseDate, baseTime) = getKmaBaseDateTime()
                 val (vilageDate, vilageTime) = getVilageBaseDateTime()
                 val tmFc = getMidTmFc()
                 val fmt = DateTimeFormatter.ofPattern("yyyyMMdd")
                 val today = LocalDate.now()
 
-                // 필수 3개 API 호출
-                val kmaRes = KmaWeatherClient.api.getUltraSrtNcst(
-                    baseDate = baseDate,
-                    baseTime = baseTime
-                )
-                val vilageRes = KmaWeatherClient.api.getVilageFcst(
-                    baseDate = vilageDate,
-                    baseTime = vilageTime
-                )
-                val airRes = AirKoreaClient.api.getAirQuality()
+                // 필수 3개 + 중기예보(후보 tmFc 3개 병렬) 한 번에 동시 호출
+                val candidateTmFcs = listOf(
+                    tmFc,
+                    "${today.minusDays(1).format(fmt)}1800",
+                    "${today.minusDays(1).format(fmt)}0600"
+                ).distinct()
+
+                val (kmaRes, vilageRes, airRes, midDailyList) = coroutineScope {
+                    val kmaDeferred = async {
+                        KmaWeatherClient.api.getUltraSrtNcst(
+                            baseDate = baseDate,
+                            baseTime = baseTime,
+                            nx = nx,
+                            ny = ny
+                        )
+                    }
+                    val vilageDeferred = async {
+                        KmaWeatherClient.api.getVilageFcst(
+                            baseDate = vilageDate,
+                            baseTime = vilageTime,
+                            nx = nx,
+                            ny = ny
+                        )
+                    }
+                    val airDeferred = async {
+                        runCatching { AirKoreaClient.api.getAirQuality() }.getOrNull()
+                    }
+                    val midDeferred = async {
+                        runCatching {
+                            val results = candidateTmFcs.map { cand ->
+                                async {
+                                    val taDef = async {
+                                        KmaWeatherClient.api.getMidTa(
+                                            regId = "11B10101",
+                                            tmFc = cand
+                                        )
+                                    }
+                                    val landDef = async {
+                                        KmaWeatherClient.api.getMidLandFcst(
+                                            regId = "11B00000",
+                                            tmFc = cand
+                                        )
+                                    }
+                                    Triple(cand, taDef.await(), landDef.await())
+                                }
+                            }.map { it.await() }
+
+                            val best = results.firstOrNull { (_, ta, land) ->
+                                ta.response.header.resultCode == "00" &&
+                                        land.response.header.resultCode == "00"
+                            }
+
+                            val taItem = best?.second?.response?.body?.items?.item?.firstOrNull()
+                            val landItem = best?.third?.response?.body?.items?.item?.firstOrNull()
+
+                            if (best != null && taItem != null && landItem != null) {
+                                android.util.Log.d("MyWeather", "중기예보 병렬 성공 (tmFc=${best.first})")
+                                (4..10).mapNotNull { dayOffset ->
+                                    val rawMin = taItem["taMin$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
+                                    val rawMax = taItem["taMax$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
+                                    if (rawMin == null && rawMax == null) return@mapNotNull null
+
+                                    val date = today.plusDays(dayOffset.toLong())
+                                    val dayOfWeek = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+
+                                    val rnAm = landItem["rnSt${dayOffset}Am"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
+                                    val rnPm = landItem["rnSt${dayOffset}Pm"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
+                                    val maxPop = maxOf(rnAm, rnPm)
+
+                                    val rawWf = landItem["wf${dayOffset}Pm"]?.toString()
+                                        ?: landItem["wf${dayOffset}Am"]?.toString()
+                                        ?: landItem["wf$dayOffset"]?.toString()
+                                        ?: "정보 없음"
+
+                                    DailyForecast(
+                                        dateLabel = "${date.dayOfMonth}일($dayOfWeek)",
+                                        minTemp = rawMin?.toString() ?: "--",
+                                        maxTemp = rawMax?.toString() ?: "--",
+                                        skyText = midWfToTextWithEmoji(rawWf),
+                                        pop = "${maxPop}%",
+                                        humidity = ""
+                                    )
+                                }.take(7)
+                            } else {
+                                android.util.Log.e("MyWeather", "중기예보 후보 tmFc 모두 NO_DATA: $candidateTmFcs")
+                                emptyList()
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+
+                    Quadruple(
+                        kmaDeferred.await(),
+                        vilageDeferred.await(),
+                        airDeferred.await(),
+                        midDeferred.await()
+                    )
+                }
 
                 if (kmaRes.response.header.resultCode != "00") {
                     throw Exception("기상청 실황 에러: ${kmaRes.response.header.resultMsg}")
@@ -195,70 +349,8 @@ fun WeatherScreen() {
                         )
                     }
 
-                // 3. 주간 예보 (7일) - 중기예보 전용 (4일~10일째) + 이모지 적용
-                val midDailyList = try {
-                    val candidateTmFcs = listOf(
-                        tmFc,
-                        "${today.minusDays(1).format(fmt)}1800",
-                        "${today.minusDays(1).format(fmt)}0600"
-                    ).distinct()
-
-                    var midTaRes: MidTaResponse? = null
-                    var midLandRes: MidLandResponse? = null
-
-                    for (cand in candidateTmFcs) {
-                        val ta = KmaWeatherClient.api.getMidTa(tmFc = cand)
-                        val land = KmaWeatherClient.api.getMidLandFcst(tmFc = cand)
-                        if (ta.response.header.resultCode == "00" && land.response.header.resultCode == "00") {
-                            midTaRes = ta
-                            midLandRes = land
-                            android.util.Log.d("MyWeather", "중기예보 성공 (tmFc=$cand)")
-                            break
-                        }
-                    }
-
-                    val taItem = midTaRes?.response?.body?.items?.item?.firstOrNull()
-                    val landItem = midLandRes?.response?.body?.items?.item?.firstOrNull()
-
-                    if (taItem != null && landItem != null) {
-                        (4..10).mapNotNull { dayOffset ->
-                            val rawMin = taItem["taMin$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
-                            val rawMax = taItem["taMax$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
-                            if (rawMin == null && rawMax == null) return@mapNotNull null
-
-                            val date = today.plusDays(dayOffset.toLong())
-                            val dayOfWeek = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
-
-                            val rnAm = landItem["rnSt${dayOffset}Am"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
-                            val rnPm = landItem["rnSt${dayOffset}Pm"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
-                            val maxPop = maxOf(rnAm, rnPm)
-
-                            val rawWf = landItem["wf${dayOffset}Pm"]?.toString()
-                                ?: landItem["wf${dayOffset}Am"]?.toString()
-                                ?: landItem["wf$dayOffset"]?.toString()
-                                ?: "정보 없음"
-                            val wfText = midWfToTextWithEmoji(rawWf)
-
-                            DailyForecast(
-                                dateLabel = "${date.dayOfMonth}일($dayOfWeek)",
-                                minTemp = rawMin?.toString() ?: "--",
-                                maxTemp = rawMax?.toString() ?: "--",
-                                skyText = wfText,
-                                pop = "${maxPop}%",
-                                humidity = ""
-                            )
-                        }.take(7)
-                    } else {
-                        android.util.Log.e("MyWeather", "중기예보 후보 tmFc 모두 NO_DATA: $candidateTmFcs")
-                        emptyList()
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("MyWeather", "중기예보 실패", e)
-                    emptyList()
-                }
-
-                // 4. 에어코리아 (수치 기준 등급 계산으로 통일)
-                val dust = airRes.response.body?.items?.firstOrNull()
+                // 3. 에어코리아 (수치 기준 등급 계산으로 통일)
+                val dust = airRes?.response?.body?.items?.firstOrNull()
 
                 val roundedTemp = map["T1H"]?.toDoubleOrNull()?.roundToInt()?.toString() ?: "--"
                 val humidity = map["REH"] ?: "--"
@@ -272,6 +364,7 @@ fun WeatherScreen() {
 
                 graphHourlyList = graphList
                 uiState = WeatherUiState(
+                    dongName = dongName,
                     temp = roundedTemp,
                     humidity = humidity,
                     windSpeed = windSpeed,
@@ -288,7 +381,7 @@ fun WeatherScreen() {
                 // DataStore 저장 + 홈 화면 위젯 즉시 갱신
                 WeatherCache.saveNcst(
                     context = context,
-                    ncstKey = "$baseDate $baseTime",
+                    ncstKey = "$baseDate $baseTime ($nx,$ny)",
                     temp = roundedTemp,
                     humidity = humidity,
                     windSpeed = windSpeed,
@@ -305,7 +398,11 @@ fun WeatherScreen() {
                         dustTime = dustTime
                     )
                 }
-                WeatherWidget().updateAll(context)
+                runCatching {
+                    WeatherWidget().updateAll(context)
+                }.onFailure { e ->
+                    android.util.Log.e("MyWeather", "위젯 갱신 실패", e)
+                }
             } catch (e: Exception) {
                 errorMessage = "불러오기 실패: ${e.message}"
             } finally {
@@ -315,8 +412,56 @@ fun WeatherScreen() {
         }
     }
 
-    LaunchedEffect(Unit) {
+    // 1) 알림 권한 요청 런처 (위치 권한 끝난 뒤에 실행)
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // 허용/거부 여부와 무관하게 날씨는 이미 불러오는 중
+    }
+
+    // 2) 위치 권한 요청 런처
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
         fetchAll(fromRefresh = false)
+
+        // 위치 팝업이 닫힌 뒤에 알림 권한이 아직 없으면 이어서 요청
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotif = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasNotif) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasFine || hasCoarse) {
+            fetchAll(fromRefresh = false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val hasNotif = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasNotif) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
     }
 
     val backgroundBrush = getDynamicBackgroundBrush(currentHour)
@@ -341,7 +486,7 @@ fun WeatherScreen() {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "📍 서울 중화동",
+                    text = "📍 ${uiState.dongName}",
                     fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White
