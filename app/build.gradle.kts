@@ -66,4 +66,18 @@ dependencies {
     androidTestImplementation(libs.androidx.ui.test.junit4)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
+
+    // 네트워크 & JSON (Retrofit + Gson)
+    implementation(libs.retrofit)
+    implementation(libs.retrofit.converter.gson)
+
+    // 백그라운드 주기 작업 (WorkManager)
+    implementation(libs.androidx.work.runtime.ktx)
+
+    // 홈 화면 위젯 (Jetpack Glance)
+    implementation(libs.androidx.glance.appwidget)
+    implementation(libs.androidx.glance.material3)
+
+    // 위젯·백그라운드 데이터 공유용 (DataStore)
+    implementation(libs.androidx.datastore.preferences)
 }
