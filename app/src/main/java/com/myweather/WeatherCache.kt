@@ -13,9 +13,9 @@ val Context.weatherDataStore: DataStore<Preferences> by preferencesDataStore(nam
 object WeatherCacheKeys {
     // 마지막으로 성공적으로 가져온 발표 시각 (중복 호출 방지용)
     val LAST_NCST_KEY = stringPreferencesKey("last_ncst_key")
+    val LAST_AIR_KEY = stringPreferencesKey("last_air_key")
     val LAST_VILAGE_KEY = stringPreferencesKey("last_vilage_key")
     val LAST_MID_KEY = stringPreferencesKey("last_mid_key")
-    val LAST_AIR_TIME = stringPreferencesKey("last_air_time")
 
     // 위젯/앱에서 바로 꺼내 쓸 요약 캐시 데이터
     val TEMP = stringPreferencesKey("temp")
@@ -67,7 +67,7 @@ object WeatherCache {
         dustTime: String
     ) {
         context.weatherDataStore.edit { prefs ->
-            prefs[WeatherCacheKeys.LAST_AIR_TIME] = airKey
+            prefs[WeatherCacheKeys.LAST_AIR_KEY] = airKey
             prefs[WeatherCacheKeys.PM10_VALUE] = pm10Value
             prefs[WeatherCacheKeys.PM10_GRADE] = pm10Grade
             prefs[WeatherCacheKeys.PM25_VALUE] = pm25Value

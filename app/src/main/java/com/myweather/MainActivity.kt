@@ -1,5 +1,7 @@
 package com.myweather
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,16 +27,25 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.glance.appwidget.updateAll
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 // 화면에 뿌려줄 정리된 상태 데이터
 data class WeatherUiState(
@@ -66,6 +77,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        // Android 13 이상 알림 권한 요청
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+        }
+
+        // 백그라운드 1시간 주기 날씨 갱신 예약
+        scheduleWeatherWorker()
+
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -73,6 +93,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun scheduleWeatherWorker() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val workRequest = PeriodicWorkRequestBuilder<WeatherWorker>(1, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "MyWeatherSync",
+            ExistingPeriodicWorkPolicy.KEEP,
+            workRequest
+        )
     }
 }
 
@@ -82,14 +118,20 @@ fun WeatherScreen() {
     var uiState by remember { mutableStateOf(WeatherUiState()) }
     var graphHourlyList by remember { mutableStateOf<List<GraphHourlyItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var currentHour by remember { mutableStateOf(LocalTime.now().hour) }
 
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+    val context = LocalContext.current
 
-    fun fetchAll() {
-        isLoading = true
+    fun fetchAll(fromRefresh: Boolean = false) {
+        if (fromRefresh) {
+            isRefreshing = true
+        } else {
+            isLoading = true
+        }
         errorMessage = null
         currentHour = LocalTime.now().hour
         scope.launch {
@@ -215,33 +257,66 @@ fun WeatherScreen() {
                     emptyList()
                 }
 
-                // 4. 에어코리아
+                // 4. 에어코리아 (수치 기준 등급 계산으로 통일)
                 val dust = airRes.response.body?.items?.firstOrNull()
+
+                val roundedTemp = map["T1H"]?.toDoubleOrNull()?.roundToInt()?.toString() ?: "--"
+                val humidity = map["REH"] ?: "--"
+                val windSpeed = map["WSD"] ?: "--"
+                val pty = ptyCodeToText(map["PTY"])
+                val pm10Value = dust?.pm10Value ?: "--"
+                val pm10Grade = pm10ValueToGrade(dust?.pm10Value)
+                val pm25Value = dust?.pm25Value ?: "--"
+                val pm25Grade = pm25ValueToGrade(dust?.pm25Value)
+                val dustTime = dust?.dataTime ?: ""
 
                 graphHourlyList = graphList
                 uiState = WeatherUiState(
-                    temp = map["T1H"] ?: "--",
-                    humidity = map["REH"] ?: "--",
-                    windSpeed = map["WSD"] ?: "--",
-                    pty = ptyCodeToText(map["PTY"]),
-                    pm10Value = dust?.pm10Value ?: "--",
-                    pm10Grade = dustGradeToText(dust?.pm10Grade),
-                    pm25Value = dust?.pm25Value ?: "--",
-                    pm25Grade = dustGradeToText(dust?.pm25Grade),
+                    temp = roundedTemp,
+                    humidity = humidity,
+                    windSpeed = windSpeed,
+                    pty = pty,
+                    pm10Value = pm10Value,
+                    pm10Grade = pm10Grade,
+                    pm25Value = pm25Value,
+                    pm25Grade = pm25Grade,
                     baseDateTime = "$baseDate $baseTime",
-                    dustTime = dust?.dataTime ?: "",
+                    dustTime = dustTime,
                     dailyList = midDailyList
                 )
+
+                // DataStore 저장 + 홈 화면 위젯 즉시 갱신
+                WeatherCache.saveNcst(
+                    context = context,
+                    ncstKey = "$baseDate $baseTime",
+                    temp = roundedTemp,
+                    humidity = humidity,
+                    windSpeed = windSpeed,
+                    pty = pty
+                )
+                if (dust != null) {
+                    WeatherCache.saveAir(
+                        context = context,
+                        airKey = getAirKoreaBaseKey(),
+                        pm10Value = pm10Value,
+                        pm10Grade = pm10Grade,
+                        pm25Value = pm25Value,
+                        pm25Grade = pm25Grade,
+                        dustTime = dustTime
+                    )
+                }
+                WeatherWidget().updateAll(context)
             } catch (e: Exception) {
                 errorMessage = "불러오기 실패: ${e.message}"
             } finally {
                 isLoading = false
+                isRefreshing = false
             }
         }
     }
 
     LaunchedEffect(Unit) {
-        fetchAll()
+        fetchAll(fromRefresh = false)
     }
 
     val backgroundBrush = getDynamicBackgroundBrush(currentHour)
@@ -254,8 +329,8 @@ fun WeatherScreen() {
             .navigationBarsPadding()
     ) {
         PullToRefreshBox(
-            isRefreshing = isLoading,
-            onRefresh = { fetchAll() },
+            isRefreshing = isRefreshing,
+            onRefresh = { fetchAll(fromRefresh = true) },
             modifier = Modifier.fillMaxSize()
         ) {
             Column(
@@ -389,7 +464,7 @@ fun WeatherScreen() {
                         // 5. 기준 시각 안내
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                text = "기상청 기준: ${uiState.baseDateTime}",
+                                text = "기상청 기준: ${formatKmaDateTime(uiState.baseDateTime)}",
                                 fontSize = 12.sp,
                                 color = Color.White.copy(alpha = 0.7f)
                             )
@@ -407,7 +482,7 @@ fun WeatherScreen() {
                 Spacer(modifier = Modifier.height(20.dp))
 
                 Button(
-                    onClick = { fetchAll() },
+                    onClick = { fetchAll(fromRefresh = true) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White.copy(alpha = 0.25f),
                         contentColor = Color.White
@@ -526,7 +601,6 @@ fun DustBarRow(
         }
     }
 }
-
 
 @Composable
 fun HourlyTempGraph(items: List<GraphHourlyItem>) {
@@ -780,4 +854,13 @@ fun midWfToTextWithEmoji(wf: String): String = when {
     wf.contains("구름많음") || wf.contains("구름많고") -> "$wf ⛅"
     wf.contains("맑음") -> "$wf ☀️"
     else -> wf
+}
+
+// "20261220 1500" -> "2026-12-20 15:00" 통일 포맷
+fun formatKmaDateTime(raw: String): String {
+    val parts = raw.trim().split(" ")
+    if (parts.size != 2 || parts[0].length != 8 || parts[1].length != 4) return raw
+    val d = parts[0]
+    val t = parts[1]
+    return "${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6, 8)} ${t.substring(0, 2)}:${t.substring(2, 4)}"
 }

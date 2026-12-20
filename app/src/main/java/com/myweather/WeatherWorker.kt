@@ -2,34 +2,25 @@ package com.myweather
 
 import android.content.Context
 import android.util.Log
+import androidx.glance.appwidget.updateAll
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 class WeatherWorker(
     appContext: Context,
-    params: WorkerParameters
-) : CoroutineWorker(appContext, params) {
+    workerParams: WorkerParameters
+) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
         return try {
             val (baseDate, baseTime) = getKmaBaseDateTime()
             val ncstKey = "$baseDate $baseTime"
-
-            val (vilageDate, vilageTime) = getVilageBaseDateTime()
-            val vilageKey = "$vilageDate $vilageTime"
-
-            val midTmFc = getMidTmFc()
             val airKey = getAirKoreaBaseKey()
 
-            val lastNcst = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_NCST_KEY)
-            val lastAir = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_AIR_TIME)
-            val lastVilage = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_VILAGE_KEY)
-            val lastMid = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_MID_KEY)
-
-            // 1. 초단기실황 (매시 40분 이후 새 발표 시각일 때만 호출)
-            if (lastNcst != ncstKey) {
+            // 1. 기상청 초단기실황 갱신
+            val lastNcstKey = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_NCST_KEY)
+            if (lastNcstKey != ncstKey) {
                 val kmaRes = KmaWeatherClient.api.getUltraSrtNcst(
                     baseDate = baseDate,
                     baseTime = baseTime
@@ -38,81 +29,126 @@ class WeatherWorker(
                     val items = kmaRes.response.body?.items?.item.orEmpty()
                     val map = items.associate { it.category to it.obsrValue }
 
+                    val prevPty = WeatherCache.getString(applicationContext, WeatherCacheKeys.PTY) ?: "강수 없음 ☀️"
+                    val newPty = ptyCodeToText(map["PTY"])
+
+                    val wasRaining = !prevPty.startsWith("강수 없음") && prevPty != "정보 없음"
+                    val isRaining = !newPty.startsWith("강수 없음") && newPty != "정보 없음"
+
+                    // 1. 비/눈 시작 알림 (강수 없음 -> 비/눈)
+                    if (!wasRaining && isRaining) {
+                        WeatherNotifier.sendDustAlert(
+                            context = applicationContext,
+                            title = "☔ 강수 알림",
+                            message = "현재 서울 중화동: $newPty",
+                            notifId = WeatherNotifier.NOTIF_ID_RAIN
+                        )
+                    }
+                    //2. 그쳤을 때
+                    else if (wasRaining && !isRaining) {
+                        WeatherNotifier.sendDustAlert(
+                            context = applicationContext,
+                            title = "☀️ 강수 종료 알림",
+                            message = "비/눈이 그쳤습니다.",
+                            notifId = WeatherNotifier.NOTIF_ID_RAIN
+                        )
+                    }
                     WeatherCache.saveNcst(
                         context = applicationContext,
                         ncstKey = ncstKey,
-                        temp = map["T1H"] ?: "--",
+                        temp = map["T1H"]?.toDoubleOrNull()?.roundToInt()?.toString() ?: "--",
                         humidity = map["REH"] ?: "--",
                         windSpeed = map["WSD"] ?: "--",
                         pty = ptyCodeToText(map["PTY"])
                     )
-                    Log.d("WeatherWorker", "초단기실황 갱신 완료 ($ncstKey)")
+                    Log.d("WeatherWorker", "실황 갱신 완료 ($ncstKey)")
                 }
-            } else {
-                Log.d("WeatherWorker", "초단기실황 스킵 (이미 최신: $ncstKey)")
             }
 
-            // 2. 에어코리아 미세먼지 (매시 20분 이후 새 시각일 때만 별도 호출)
-            if (lastAir != airKey) {
+            // 2. 에어코리아 미세먼지 갱신 + 등급 변화 알림
+            val lastAirKey = WeatherCache.getString(applicationContext, WeatherCacheKeys.LAST_AIR_KEY)
+            if (lastAirKey != airKey) {
                 val airRes = AirKoreaClient.api.getAirQuality()
                 val dust = airRes.response.body?.items?.firstOrNull()
+
                 if (dust != null) {
+                    // 저장하기 전에 이전 등급 먼저 꺼내기
+                    val prevPm10 = WeatherCache.getString(applicationContext, WeatherCacheKeys.PM10_GRADE) ?: "좋음"
+                    val prevPm25 = WeatherCache.getString(applicationContext, WeatherCacheKeys.PM25_GRADE) ?: "좋음"
+
+                    // 수치 기준으로 직접 등급 계산 (API 24시간 이동평균 오차 방지)
+                    val newPm10 = pm10ValueToGrade(dust.pm10Value)
+                    val newPm25 = pm25ValueToGrade(dust.pm25Value)
+
+                    val badGrades = setOf("나쁨", "매우나쁨")
+
+                    // 악화 감지 (좋음/보통 -> 나쁨/매우나쁨)
+                    val pm10Worsened = prevPm10 !in badGrades && newPm10 in badGrades
+                    val pm25Worsened = prevPm25 !in badGrades && newPm25 in badGrades
+
+                    // 호전 감지 (나쁨/매우나쁨 -> 좋음)
+                    val pm10Improved = prevPm10 in badGrades && newPm10 == "좋음"
+                    val pm25Improved = prevPm25 in badGrades && newPm25 == "좋음"
+
+                    when {
+                        pm10Worsened || pm25Worsened -> {
+                            WeatherNotifier.sendDustAlert(
+                                context = applicationContext,
+                                title = "😷 대기질 악화 알림",
+                                message = "미세먼지: $newPm10 (${dust.pm10Value}) · 초미세먼지: $newPm25 (${dust.pm25Value})"
+                            )
+                        }
+                        pm10Improved || pm25Improved -> {
+                            WeatherNotifier.sendDustAlert(
+                                context = applicationContext,
+                                title = "🌿 대기질 개선 알림",
+                                message = "미세먼지: $newPm10 (${dust.pm10Value}) · 초미세먼지: $newPm25 (${dust.pm25Value})"
+                            )
+                        }
+                    }
+
+                    // 비교 끝났으니 새 값 저장
                     WeatherCache.saveAir(
                         context = applicationContext,
                         airKey = airKey,
                         pm10Value = dust.pm10Value ?: "--",
-                        pm10Grade = dustGradeToText(dust.pm10Grade),
+                        pm10Grade = newPm10,
                         pm25Value = dust.pm25Value ?: "--",
-                        pm25Grade = dustGradeToText(dust.pm25Grade),
+                        pm25Grade = newPm25,
                         dustTime = dust.dataTime ?: ""
                     )
                     Log.d("WeatherWorker", "미세먼지 갱신 완료 ($airKey)")
                 }
-            } else {
-                Log.d("WeatherWorker", "미세먼지 스킵 (이미 최신: $airKey)")
             }
 
-            // 3. 단기예보 (02, 05, 08, 11, 14, 17, 20, 23시 + 15분 이후 새 시각일 때만)
-            if (lastVilage != vilageKey) {
-                val vilageRes = KmaWeatherClient.api.getVilageFcst(
-                    baseDate = vilageDate,
-                    baseTime = vilageTime
-                )
-                if (vilageRes.response.header.resultCode == "00") {
-                    WeatherCache.saveVilageKey(applicationContext, vilageKey)
-                    Log.d("WeatherWorker", "단기예보 갱신 완료 ($vilageKey)")
-                }
-            } else {
-                Log.d("WeatherWorker", "단기예보 스킵 (이미 최신: $vilageKey)")
-            }
-
-            // 4. 중기예보 (06시, 18시 + 10분 이후 새 발표 시각일 때만, NO_DATA면 직전 시각 재시도)
-            if (lastMid != midTmFc) {
-                val fmt = DateTimeFormatter.ofPattern("yyyyMMdd")
-                val today = LocalDate.now()
-                val candidates = listOf(
-                    midTmFc,
-                    "${today.minusDays(1).format(fmt)}1800",
-                    "${today.minusDays(1).format(fmt)}0600"
-                ).distinct()
-
-                for (cand in candidates) {
-                    val ta = KmaWeatherClient.api.getMidTa(tmFc = cand)
-                    val land = KmaWeatherClient.api.getMidLandFcst(tmFc = cand)
-                    if (ta.response.header.resultCode == "00" && land.response.header.resultCode == "00") {
-                        WeatherCache.saveMidKey(applicationContext, cand)
-                        Log.d("WeatherWorker", "중기예보 갱신 완료 (tmFc=$cand)")
-                        break
-                    }
-                }
-            } else {
-                Log.d("WeatherWorker", "중기예보 스킵 (이미 최신: $midTmFc)")
-            }
+            // 3. 홈 화면 위젯 최신 캐시로 새로고침
+            WeatherWidget().updateAll(applicationContext)
 
             Result.success()
         } catch (e: Exception) {
-            Log.e("WeatherWorker", "백그라운드 갱신 실패, 재시도 예정", e)
+            Log.e("WeatherWorker", "백그라운드 갱신 실패", e)
             Result.retry()
         }
+    }
+}
+
+// 수치 기준 등급 계산 (에어코리아 실시간 기준)
+fun pm10ValueToGrade(value: String?): String {
+    val v = value?.toIntOrNull() ?: return "정보없음"
+    return when {
+        v <= 30 -> "좋음"
+        v <= 80 -> "보통"
+        v <= 150 -> "나쁨"
+        else -> "매우나쁨"
+    }
+}
+
+fun pm25ValueToGrade(value: String?): String {
+    val v = value?.toIntOrNull() ?: return "정보없음"
+    return when {
+        v <= 15 -> "좋음"
+        v <= 35 -> "보통"
+        v <= 75 -> "나쁨"
+        else -> "매우나쁨"
     }
 }
