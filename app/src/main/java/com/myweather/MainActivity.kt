@@ -3,18 +3,38 @@ package com.myweather
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
 
 // 화면에 뿌려줄 정리된 상태 데이터
 data class WeatherUiState(
@@ -28,11 +48,23 @@ data class WeatherUiState(
     val pm25Grade: String = "정보없음",
     val baseDateTime: String = "",
     val dustTime: String = "",
-    val hourlyList: List<HourlyForecast> = emptyList()
+    val hourlyList: List<HourlyForecast> = emptyList(),
+    val dailyList: List<DailyForecast> = emptyList()
+)
+
+// 그래프용 시간별 예보 (강수확률 + 습도 + 날짜 바뀜 구분)
+data class GraphHourlyItem(
+    val timeLabel: String,        // "14시" 또는 "21일(월)\n00시"
+    val temp: Int,                // 기온(숫자)
+    val skyText: String,          // "맑음 ☀️"
+    val pop: String,              // 강수확률 ("20%")
+    val humidity: String,         // 습도 ("55%")
+    val isNewDay: Boolean = false // 날짜 바뀜 여부
 )
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
@@ -44,74 +76,149 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WeatherScreen() {
     var uiState by remember { mutableStateOf(WeatherUiState()) }
+    var graphHourlyList by remember { mutableStateOf<List<GraphHourlyItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var currentHour by remember { mutableStateOf(LocalTime.now().hour) }
 
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     fun fetchAll() {
         isLoading = true
         errorMessage = null
+        currentHour = LocalTime.now().hour
         scope.launch {
             try {
                 val (baseDate, baseTime) = getKmaBaseDateTime()
-                val (fcstDate, fcstTime) = getKmaFcstBaseDateTime()
+                val (vilageDate, vilageTime) = getVilageBaseDateTime()
+                val tmFc = getMidTmFc()
+                val fmt = DateTimeFormatter.ofPattern("yyyyMMdd")
+                val today = LocalDate.now()
 
-                // 코루틴 async로 3개 API를 병렬(동시) 호출
-                val kmaDeferred = async {
-                    KmaWeatherClient.api.getUltraSrtNcst(
-                        baseDate = baseDate,
-                        baseTime = baseTime
-                    )
-                }
-                val fcstDeferred = async {
-                    KmaWeatherClient.api.getUltraSrtFcst(
-                        baseDate = fcstDate,
-                        baseTime = fcstTime
-                    )
-                }
-                val airDeferred = async {
-                    AirKoreaClient.api.getAirQuality()
-                }
+                // 필수 3개 API 호출
+                val kmaRes = KmaWeatherClient.api.getUltraSrtNcst(
+                    baseDate = baseDate,
+                    baseTime = baseTime
+                )
+                val vilageRes = KmaWeatherClient.api.getVilageFcst(
+                    baseDate = vilageDate,
+                    baseTime = vilageTime
+                )
+                val airRes = AirKoreaClient.api.getAirQuality()
 
-                val kmaRes = kmaDeferred.await()
-                val fcstRes = fcstDeferred.await()
-                val airRes = airDeferred.await()
-
-                // 기상청 resultCode 체크 ("00"이 정상)
                 if (kmaRes.response.header.resultCode != "00") {
                     throw Exception("기상청 실황 에러: ${kmaRes.response.header.resultMsg}")
                 }
-                if (fcstRes.response.header.resultCode != "00") {
-                    throw Exception("기상청 예보 에러: ${fcstRes.response.header.resultMsg}")
+                if (vilageRes.response.header.resultCode != "00") {
+                    throw Exception("기상청 단기예보 에러: ${vilageRes.response.header.resultMsg}")
                 }
 
-                // 1. 초단기실황: category -> obsrValue 맵으로 변환
+                // 1. 초단기실황 (현재 날씨)
                 val items = kmaRes.response.body?.items?.item.orEmpty()
                 val map = items.associate { it.category to it.obsrValue }
 
-                // 2. 초단기예보: 시간(fcstDate + fcstTime)별로 묶어서 변환
-                val fcstItems = fcstRes.response.body?.items?.item.orEmpty()
-                val hourlyList = fcstItems
+                // 2. 향후 2일(48시간) 그래프 - 단기예보 전용
+                val vilageItems = vilageRes.response.body?.items?.item.orEmpty()
+                val graphList = vilageItems
                     .groupBy { it.fcstDate + it.fcstTime }
                     .toSortedMap()
-                    .map { (dateTimeKey, group) ->
+                    .entries
+                    .take(48)
+                    .mapNotNull { (dateTimeKey, group) ->
                         val catMap = group.associate { it.category to it.fcstValue }
+                        val tempVal = catMap["TMP"]?.toIntOrNull() ?: return@mapNotNull null
+                        val datePart = dateTimeKey.substring(0, 8)
                         val hour = dateTimeKey.substring(8, 10)
-                        HourlyForecast(
-                            time = "${hour}시",
-                            temp = catMap["T1H"] ?: "--",
+                        val day = dateTimeKey.substring(6, 8)
+                        val isNewDay = (hour == "00")
+                        val label = if (isNewDay) {
+                            val localDate = LocalDate.parse(datePart, fmt)
+                            val dayOfWeek = localDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+                            "${day}일($dayOfWeek)\n00시"
+                        } else {
+                            "${hour}시"
+                        }
+                        GraphHourlyItem(
+                            timeLabel = label,
+                            temp = tempVal,
                             skyText = skyAndPtyToText(catMap["SKY"], catMap["PTY"]),
-                            rain = catMap["RN1"] ?: "강수없음"
+                            pop = "${catMap["POP"] ?: "0"}%",
+                            humidity = "${catMap["REH"] ?: "--"}%",
+                            isNewDay = isNewDay
                         )
                     }
 
-                // 3. 에어코리아 첫 번째 측정 데이터
+                // 3. 주간 예보 (7일) - 중기예보 전용 (4일~10일째) + 이모지 적용
+                val midDailyList = try {
+                    val candidateTmFcs = listOf(
+                        tmFc,
+                        "${today.minusDays(1).format(fmt)}1800",
+                        "${today.minusDays(1).format(fmt)}0600"
+                    ).distinct()
+
+                    var midTaRes: MidTaResponse? = null
+                    var midLandRes: MidLandResponse? = null
+
+                    for (cand in candidateTmFcs) {
+                        val ta = KmaWeatherClient.api.getMidTa(tmFc = cand)
+                        val land = KmaWeatherClient.api.getMidLandFcst(tmFc = cand)
+                        if (ta.response.header.resultCode == "00" && land.response.header.resultCode == "00") {
+                            midTaRes = ta
+                            midLandRes = land
+                            android.util.Log.d("MyWeather", "중기예보 성공 (tmFc=$cand)")
+                            break
+                        }
+                    }
+
+                    val taItem = midTaRes?.response?.body?.items?.item?.firstOrNull()
+                    val landItem = midLandRes?.response?.body?.items?.item?.firstOrNull()
+
+                    if (taItem != null && landItem != null) {
+                        (4..10).mapNotNull { dayOffset ->
+                            val rawMin = taItem["taMin$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
+                            val rawMax = taItem["taMax$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
+                            if (rawMin == null && rawMax == null) return@mapNotNull null
+
+                            val date = today.plusDays(dayOffset.toLong())
+                            val dayOfWeek = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+
+                            val rnAm = landItem["rnSt${dayOffset}Am"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
+                            val rnPm = landItem["rnSt${dayOffset}Pm"]?.toString()?.toDoubleOrNull()?.toInt() ?: 0
+                            val maxPop = maxOf(rnAm, rnPm)
+
+                            val rawWf = landItem["wf${dayOffset}Pm"]?.toString()
+                                ?: landItem["wf${dayOffset}Am"]?.toString()
+                                ?: landItem["wf$dayOffset"]?.toString()
+                                ?: "정보 없음"
+                            val wfText = midWfToTextWithEmoji(rawWf)
+
+                            DailyForecast(
+                                dateLabel = "${date.dayOfMonth}일($dayOfWeek)",
+                                minTemp = rawMin?.toString() ?: "--",
+                                maxTemp = rawMax?.toString() ?: "--",
+                                skyText = wfText,
+                                pop = "${maxPop}%",
+                                humidity = ""
+                            )
+                        }.take(7)
+                    } else {
+                        android.util.Log.e("MyWeather", "중기예보 후보 tmFc 모두 NO_DATA: $candidateTmFcs")
+                        emptyList()
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.e("MyWeather", "중기예보 실패", e)
+                    emptyList()
+                }
+
+                // 4. 에어코리아
                 val dust = airRes.response.body?.items?.firstOrNull()
 
+                graphHourlyList = graphList
                 uiState = WeatherUiState(
                     temp = map["T1H"] ?: "--",
                     humidity = map["REH"] ?: "--",
@@ -123,7 +230,7 @@ fun WeatherScreen() {
                     pm25Grade = dustGradeToText(dust?.pm25Grade),
                     baseDateTime = "$baseDate $baseTime",
                     dustTime = dust?.dataTime ?: "",
-                    hourlyList = hourlyList
+                    dailyList = midDailyList
                 )
             } catch (e: Exception) {
                 errorMessage = "불러오기 실패: ${e.message}"
@@ -137,84 +244,522 @@ fun WeatherScreen() {
         fetchAll()
     }
 
-    Column(
+    val backgroundBrush = getDynamicBackgroundBrush(currentHour)
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+            .background(backgroundBrush)
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
-        Text("중화동 날씨 & 미세먼지", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Spacer(modifier = Modifier.height(16.dp))
-
-        when {
-            isLoading -> CircularProgressIndicator()
-            errorMessage != null -> Text(
-                text = errorMessage ?: "",
-                color = MaterialTheme.colorScheme.error
-            )
-            else -> {
-                Text("${uiState.temp}°C", fontSize = 56.sp, fontWeight = FontWeight.ExtraBold)
-                Text(uiState.pty, fontSize = 20.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("습도 ${uiState.humidity}% · 풍속 ${uiState.windSpeed}m/s", fontSize = 16.sp)
-
-                Spacer(modifier = Modifier.height(20.dp))
-                Divider()
-                Spacer(modifier = Modifier.height(20.dp))
-
+        PullToRefreshBox(
+            isRefreshing = isLoading,
+            onRefresh = { fetchAll() },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Text(
-                    "미세먼지(PM10): ${uiState.pm10Value}㎍/㎥ (${uiState.pm10Grade})",
-                    fontSize = 16.sp
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    "초미세먼지(PM2.5): ${uiState.pm25Value}㎍/㎥ (${uiState.pm25Grade})",
-                    fontSize = 16.sp
+                    text = "📍 서울 중화동",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
                 )
 
                 Spacer(modifier = Modifier.height(20.dp))
-                Divider()
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("향후 6시간 예보", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(12.dp))
 
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp)
-                ) {
-                    items(uiState.hourlyList) { item ->
-                        Card {
+                when {
+                    isLoading && uiState.temp == "--" -> {
+                        Spacer(modifier = Modifier.height(140.dp))
+                        CircularProgressIndicator(color = Color.White)
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text("날씨 정보를 불러오는 중...", color = Color.White.copy(alpha = 0.8f))
+                    }
+
+                    errorMessage != null -> {
+                        GlassCard(modifier = Modifier.fillMaxWidth()) {
                             Column(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.padding(20.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Text(item.time, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(item.skyText, fontSize = 14.sp)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text("${item.temp}°", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = errorMessage ?: "",
+                                    color = Color(0xFFFFD1D1),
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        // 1. 메인 기온
+                        Text(
+                            text = "${uiState.temp}°",
+                            fontSize = 86.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            lineHeight = 90.sp
+                        )
+                        Text(
+                            text = uiState.pty,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White.copy(alpha = 0.95f)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "💧 습도 ${uiState.humidity}%",
+                                fontSize = 14.sp,
+                                color = Color.White.copy(alpha = 0.88f)
+                            )
+                            Text(
+                                text = "💨 풍속 ${uiState.windSpeed}m/s",
+                                fontSize = 14.sp,
+                                color = Color.White.copy(alpha = 0.88f)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        // 2. 향후 2일(48시간) 기온 그래프 (단기예보)
+                        if (graphHourlyList.isNotEmpty()) {
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(vertical = 16.dp)) {
+                                    Text(
+                                        text = "향후 2일 시간별 예보",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    HourlyTempGraph(items = graphHourlyList)
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 3. 통합 미세먼지 가로 막대 그래프 카드
+                        CombinedDustBarCard(
+                            pm10Value = uiState.pm10Value,
+                            pm10Grade = uiState.pm10Grade,
+                            pm25Value = uiState.pm25Value,
+                            pm25Grade = uiState.pm25Grade
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 4. 주간 예보 (7일 - 중기예보 전용)
+                        if (uiState.dailyList.isNotEmpty()) {
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(16.dp)) {
+                                    Text(
+                                        text = "중기 예보 (7일)",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    uiState.dailyList.forEachIndexed { index, daily ->
+                                        DailyForecastRow(daily)
+                                        if (index < uiState.dailyList.lastIndex) {
+                                            Divider(
+                                                color = Color.White.copy(alpha = 0.15f),
+                                                modifier = Modifier.padding(vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        // 5. 기준 시각 안내
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "기상청 기준: ${uiState.baseDateTime}",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.7f)
+                            )
+                            if (uiState.dustTime.isNotEmpty()) {
+                                Text(
+                                    text = "에어코리아 기준: ${uiState.dustTime}",
+                                    fontSize = 12.sp,
+                                    color = Color.White.copy(alpha = 0.7f)
+                                )
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("기상청 기준: ${uiState.baseDateTime}", fontSize = 12.sp)
-                if (uiState.dustTime.isNotEmpty()) {
-                    Text("에어코리아 기준: ${uiState.dustTime}", fontSize = 12.sp)
+                Spacer(modifier = Modifier.height(20.dp))
+
+                Button(
+                    onClick = { fetchAll() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.25f),
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.height(46.dp)
+                ) {
+                    Text(
+                        text = "🔄 새로고침",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
                 }
             }
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-        Button(onClick = { fetchAll() }) {
-            Text("새로고침")
         }
     }
 }
 
-// 기상청 강수형태(PTY) 코드 -> 한글 변환
+// 미세먼지(위) + 초미세먼지(아래) 가로 막대 그래프 통합 카드
+@Composable
+fun CombinedDustBarCard(
+    pm10Value: String,
+    pm10Grade: String,
+    pm25Value: String,
+    pm25Grade: String
+) {
+    GlassCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "대기질 현황",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            DustBarRow(
+                title = "미세먼지 (PM10)",
+                value = pm10Value,
+                grade = pm10Grade,
+                maxScale = 150f
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            DustBarRow(
+                title = "초미세먼지 (PM2.5)",
+                value = pm25Value,
+                grade = pm25Grade,
+                maxScale = 75f
+            )
+        }
+    }
+}
+
+@Composable
+fun DustBarRow(
+    title: String,
+    value: String,
+    grade: String,
+    maxScale: Float
+) {
+    val numeric = value.toFloatOrNull() ?: 0f
+    val progress = (numeric / maxScale).coerceIn(0f, 1f)
+    val barColor = dustGradeColor(grade)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                color = Color.White.copy(alpha = 0.9f)
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "$value ㎍/㎥",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50.dp))
+                        .background(barColor)
+                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = grade,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(10.dp)
+                .clip(RoundedCornerShape(50.dp))
+                .background(Color.White.copy(alpha = 0.2f))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progress)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(50.dp))
+                    .background(barColor)
+            )
+        }
+    }
+}
+
+
+@Composable
+fun HourlyTempGraph(items: List<GraphHourlyItem>) {
+    val itemWidth = 60.dp
+    val graphHeight = 76.dp
+    val hScroll = rememberScrollState()
+
+    val minTemp = items.minOf { it.temp }
+    val maxTemp = items.maxOf { it.temp }
+    val tempRange = (maxTemp - minTemp).coerceAtLeast(1)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(hScroll)
+            .padding(horizontal = 8.dp)
+    ) {
+        Column {
+            // 1. 기온 숫자 (그래프 위)
+            Row {
+                items.forEach { item ->
+                    Box(
+                        modifier = Modifier.width(itemWidth),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${item.temp}°",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // 2. 꺾은선 그래프 + 날짜 바뀜 세로 점선
+            Canvas(
+                modifier = Modifier
+                    .width(itemWidth * items.size)
+                    .height(graphHeight)
+            ) {
+                val stepX = itemWidth.toPx()
+                val topPad = 14.dp.toPx()
+                val bottomPad = 14.dp.toPx()
+                val usableHeight = size.height - topPad - bottomPad
+
+                val points = items.mapIndexed { index, item ->
+                    val x = stepX * index + stepX / 2f
+                    val ratio = (item.temp - minTemp).toFloat() / tempRange.toFloat()
+                    val y = size.height - bottomPad - (ratio * usableHeight)
+                    Offset(x, y)
+                }
+
+                items.forEachIndexed { index, item ->
+                    if (item.isNewDay && index > 0) {
+                        val dividerX = stepX * index
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.45f),
+                            start = Offset(dividerX, 0f),
+                            end = Offset(dividerX, size.height),
+                            strokeWidth = 1.2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(
+                                floatArrayOf(8f, 6f), 0f
+                            )
+                        )
+                    }
+                }
+
+                if (points.size >= 2) {
+                    val fillPath = Path().apply {
+                        moveTo(points.first().x, size.height)
+                        points.forEach { lineTo(it.x, it.y) }
+                        lineTo(points.last().x, size.height)
+                        close()
+                    }
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.25f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                }
+
+                val linePath = Path().apply {
+                    points.forEachIndexed { index, pt ->
+                        if (index == 0) moveTo(pt.x, pt.y) else lineTo(pt.x, pt.y)
+                    }
+                }
+                drawPath(
+                    path = linePath,
+                    color = Color.White.copy(alpha = 0.9f),
+                    style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+
+                points.forEach { pt ->
+                    drawCircle(
+                        color = Color.White,
+                        radius = 4.dp.toPx(),
+                        center = pt
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 3. 날씨 아이콘 / 강수확률(☔) / 습도(💧) / 시각(요일 포함)
+            Row {
+                items.forEach { item ->
+                    Column(
+                        modifier = Modifier.width(itemWidth),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = item.skyText.substringAfterLast(" "),
+                            fontSize = 16.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "☔${item.pop}",
+                            fontSize = 10.sp,
+                            color = Color(0xFF90CAF9)
+                        )
+                        Text(
+                            text = "💧${item.humidity}",
+                            fontSize = 10.sp,
+                            color = Color(0xFFB3E5FC)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = item.timeLabel,
+                            fontSize = 11.sp,
+                            fontWeight = if (item.isNewDay) FontWeight.Bold else FontWeight.Normal,
+                            color = if (item.isNewDay) Color(0xFFFFE082) else Color.White.copy(alpha = 0.8f),
+                            textAlign = TextAlign.Center,
+                            lineHeight = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color.White.copy(alpha = 0.16f)),
+        content = content
+    )
+}
+
+// 주간 예보 한 줄 - 습도 제외, 강수확률만 표시
+@Composable
+fun DailyForecastRow(daily: DailyForecast) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = daily.dateLabel,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            modifier = Modifier.width(64.dp)
+        )
+        Text(
+            text = "☔ ${daily.pop}",
+            fontSize = 13.sp,
+            color = Color(0xFFB3E5FC),
+            modifier = Modifier.width(58.dp)
+        )
+        Text(
+            text = daily.skyText,
+            fontSize = 14.sp,
+            color = Color.White,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${daily.minTemp}° / ${daily.maxTemp}°",
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
+        )
+    }
+}
+
+fun getDynamicBackgroundBrush(hour: Int): Brush {
+    val colors = when (hour) {
+        in 5..7 -> listOf(
+            Color(0xFF2C3E50),
+            Color(0xFF4CA1AF),
+            Color(0xFFC4717A)
+        )
+        in 8..16 -> listOf(
+            Color(0xFF1E3C72),
+            Color(0xFF2A5298),
+            Color(0xFF4F81BD)
+        )
+        in 17..18 -> listOf(
+            Color(0xFF2B2D42),
+            Color(0xFF8D5B4C),
+            Color(0xFFE07A5F)
+        )
+        else -> listOf(
+            Color(0xFF0B1021),
+            Color(0xFF16213E),
+            Color(0xFF1A2A4A)
+        )
+    }
+    return Brush.verticalGradient(colors = colors)
+}
+
+fun dustGradeColor(grade: String): Color = when (grade) {
+    "좋음" -> Color(0xFF3B82F6)
+    "보통" -> Color(0xFF22C55E)
+    "나쁨" -> Color(0xFFF97316)
+    "매우나쁨" -> Color(0xFFEF4444)
+    else -> Color(0xFF6B7280)
+}
+
 fun ptyCodeToText(code: String?): String = when (code) {
     "0" -> "강수 없음 ☀️"
     "1" -> "비 🌧️"
@@ -224,4 +769,15 @@ fun ptyCodeToText(code: String?): String = when (code) {
     "6" -> "빗방울/눈날림 🌨️"
     "7" -> "눈날림 ❄️"
     else -> "정보 없음"
+}
+
+// 중기예보 날씨 텍스트에 이모지 매핑
+fun midWfToTextWithEmoji(wf: String): String = when {
+    wf.contains("비/눈") || wf.contains("눈/비") -> "$wf 🌨️"
+    wf.contains("눈") -> "$wf ❄️"
+    wf.contains("비") || wf.contains("소나기") -> "$wf 🌧️"
+    wf.contains("흐림") || wf.contains("흐리고") -> "$wf ☁️"
+    wf.contains("구름많음") || wf.contains("구름많고") -> "$wf ⛅"
+    wf.contains("맑음") -> "$wf ☀️"
+    else -> wf
 }

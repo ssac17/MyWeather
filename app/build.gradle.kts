@@ -29,6 +29,7 @@ android {
         }
         buildConfigField("String", "KMA_API_KEY", "\"${localProperties.getProperty("KMA_API_KEY", "")}\"")
         buildConfigField("String", "AIRKOREA_API_KEY", "\"${localProperties.getProperty("AIRKOREA_API_KEY", "")}\"")
+        buildConfigField("String", "MID_KMA_API_KEY", "\"${localProperties.getProperty("MID_KMA_API_KEY") ?: ""}\"")
     }
 
     buildTypes {
@@ -92,4 +93,7 @@ dependencies {
 
     // 위젯·백그라운드 데이터 공유용 (DataStore)
     implementation(libs.androidx.datastore.preferences)
+
+    // material3 최신 안정 버전 (PullToRefreshBox 포함)
+    implementation("androidx.compose.material3:material3:1.3.1")
 }
