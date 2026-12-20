@@ -209,9 +209,17 @@ fun WeatherScreen() {
                 val fmt = DateTimeFormatter.ofPattern("yyyyMMdd")
                 val today = LocalDate.now()
 
-                // 필수 3개 + 중기예보(후보 tmFc 3개 병렬) 한 번에 동시 호출
+                // 중기예보 캐시 슬롯 체크 (06:15 / 18:15 버퍼 기준)
+                val midRegIdTa = "11B10101"
+                val midRegIdLand = "11B00000"
+                val expectedTmFc = expectedMidTmFc()
+                val cachedMid = WeatherCache.getMidForecast(context)
+
                 val candidateTmFcs = listOf(
+                    expectedTmFc,
                     tmFc,
+                    "${today.format(fmt)}1800",
+                    "${today.format(fmt)}0600",
                     "${today.minusDays(1).format(fmt)}1800",
                     "${today.minusDays(1).format(fmt)}0600"
                 ).distinct()
@@ -237,24 +245,37 @@ fun WeatherScreen() {
                         runCatching { AirKoreaClient.api.getAirQuality() }.getOrNull()
                     }
                     val midDeferred = async {
-                        runCatching {
+                        if (isMidCacheValid(cachedMid, expectedTmFc, midRegIdLand)) {
+                            android.util.Log.d("MyWeather", "중기예보 캐시 히트 (tmFc=$expectedTmFc)")
+                            return@async cachedMid!!.dailyList
+                        }
+
+                        try {
                             val results = candidateTmFcs.map { cand ->
                                 async {
                                     val taDef = async {
                                         KmaWeatherClient.api.getMidTa(
-                                            regId = "11B10101",
+                                            regId = midRegIdTa,
                                             tmFc = cand
                                         )
                                     }
                                     val landDef = async {
                                         KmaWeatherClient.api.getMidLandFcst(
-                                            regId = "11B00000",
+                                            regId = midRegIdLand,
                                             tmFc = cand
                                         )
                                     }
                                     Triple(cand, taDef.await(), landDef.await())
                                 }
                             }.map { it.await() }
+
+                            results.forEach { (cand, ta, land) ->
+                                android.util.Log.d(
+                                    "MyWeather",
+                                    "mid cand=$cand ta=${ta.response.header.resultCode}:${ta.response.header.resultMsg} " +
+                                            "land=${land.response.header.resultCode}:${land.response.header.resultMsg}"
+                                )
+                            }
 
                             val best = results.firstOrNull { (_, ta, land) ->
                                 ta.response.header.resultCode == "00" &&
@@ -265,8 +286,7 @@ fun WeatherScreen() {
                             val landItem = best?.third?.response?.body?.items?.item?.firstOrNull()
 
                             if (best != null && taItem != null && landItem != null) {
-                                android.util.Log.d("MyWeather", "중기예보 병렬 성공 (tmFc=${best.first})")
-                                (4..10).mapNotNull { dayOffset ->
+                                val parsed = (4..10).mapNotNull { dayOffset ->
                                     val rawMin = taItem["taMin$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
                                     val rawMax = taItem["taMax$dayOffset"]?.toString()?.toDoubleOrNull()?.toInt()
                                     if (rawMin == null && rawMax == null) return@mapNotNull null
@@ -292,11 +312,33 @@ fun WeatherScreen() {
                                         humidity = ""
                                     )
                                 }.take(7)
+
+                                if (parsed.isNotEmpty()) {
+                                    android.util.Log.d(
+                                        "MyWeather",
+                                        "중기예보 병렬 성공 & 캐시 저장 (tmFc=${best.first})"
+                                    )
+                                    WeatherCache.saveMidForecast(
+                                        context = context,
+                                        tmFc = best.first,
+                                        regId = midRegIdLand,
+                                        dailyList = parsed
+                                    )
+                                    parsed
+                                } else {
+                                    cachedMid?.dailyList.orEmpty()
+                                }
                             } else {
-                                android.util.Log.e("MyWeather", "중기예보 후보 tmFc 모두 NO_DATA: $candidateTmFcs")
-                                emptyList()
+                                android.util.Log.e(
+                                    "MyWeather",
+                                    "중기예보 후보 tmFc 모두 NO_DATA: $candidateTmFcs"
+                                )
+                                cachedMid?.dailyList.orEmpty()
                             }
-                        }.getOrDefault(emptyList())
+                        } catch (e: Exception) {
+                            android.util.Log.e("MyWeather", "중기예보 파싱/호출 실패", e)
+                            cachedMid?.dailyList.orEmpty()
+                        }
                     }
 
                     Quadruple(
@@ -378,7 +420,7 @@ fun WeatherScreen() {
                     dailyList = midDailyList
                 )
 
-                // DataStore 저장 + 홈 화면 위젯 즉시 갱신
+                // DataStore 저장 + 홈 화면 위젯 갱신 (실패해도 화면 날씨 유지)
                 WeatherCache.saveNcst(
                     context = context,
                     ncstKey = "$baseDate $baseTime ($nx,$ny)",
@@ -580,26 +622,32 @@ fun WeatherScreen() {
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // 4. 주간 예보 (7일 - 중기예보 전용)
-                        if (uiState.dailyList.isNotEmpty()) {
-                            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(
-                                        text = "중기 예보 (7일)",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
-                                    )
-                                    Spacer(modifier = Modifier.height(12.dp))
+                        // 4. 주간 예보 (7일 - 중기예보 전용, NO_DATA 폴백 표시)
+                        GlassCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text(
+                                    text = "중기 예보 (7일)",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                if (uiState.dailyList.isNotEmpty()) {
                                     uiState.dailyList.forEachIndexed { index, daily ->
                                         DailyForecastRow(daily)
                                         if (index < uiState.dailyList.lastIndex) {
-                                            Divider(
+                                            HorizontalDivider(
                                                 color = Color.White.copy(alpha = 0.15f),
                                                 modifier = Modifier.padding(vertical = 8.dp)
                                             )
                                         }
                                     }
+                                } else {
+                                    Text(
+                                        text = "기상청 중기예보 서버 응답 없음 (NO_DATA)",
+                                        fontSize = 13.sp,
+                                        color = Color.White.copy(alpha = 0.75f)
+                                    )
                                 }
                             }
                         }

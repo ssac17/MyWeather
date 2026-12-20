@@ -89,7 +89,7 @@ private fun WeatherWidgetContent(
                         text = "${temp}°",
                         style = TextStyle(
                             color = ColorProvider(Color.White),
-                            fontSize = 36.sp,
+                            fontSize = 50.sp,
                             fontWeight = FontWeight.Bold
                         )
                     )

@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.first
 val Context.weatherDataStore: DataStore<Preferences> by preferencesDataStore(name = "weather_cache")
 
 object WeatherCacheKeys {
+    private val Context.weatherDataStore by preferencesDataStore(name = "weather_cache")
+
     // 마지막으로 성공적으로 가져온 발표 시각 (중복 호출 방지용)
     val LAST_NCST_KEY = stringPreferencesKey("last_ncst_key")
     val LAST_AIR_KEY = stringPreferencesKey("last_air_key")
@@ -33,6 +35,11 @@ object WeatherCacheKeys {
     val PM25_GRADE = stringPreferencesKey("pm25_grade")
     val DUST_TIME = stringPreferencesKey("dust_time")
     val UPDATED_AT = stringPreferencesKey("updated_at")
+
+    //중기예보 키
+    const val MID_TM_FC = "mid_tm_fc"
+    const val MID_REG_ID = "mid_reg_id"
+    const val MID_DAILY_RAW = "mid_daily_raw"
 }
 
 object WeatherCache {
@@ -106,4 +113,81 @@ object WeatherCache {
             prefs[WeatherCacheKeys.LAST_MID_KEY] = midKey
         }
     }
+    suspend fun saveMidForecast(
+        context: Context,
+        tmFc: String,
+        regId: String,
+        dailyList: List<DailyForecast>
+    ) {
+        if (dailyList.isEmpty()) return
+        val serialized = dailyList.joinToString(";;") { d ->
+            listOf(
+                d.dateLabel,
+                d.minTemp,
+                d.maxTemp,
+                d.skyText,
+                d.pop,
+                d.humidity
+            ).joinToString("|")
+        }
+        context.weatherDataStore.edit { prefs ->
+            prefs[stringPreferencesKey(WeatherCacheKeys.MID_TM_FC)] = tmFc
+            prefs[stringPreferencesKey(WeatherCacheKeys.MID_REG_ID)] = regId
+            prefs[stringPreferencesKey(WeatherCacheKeys.MID_DAILY_RAW)] = serialized
+        }
+    }
+
+    suspend fun getMidForecast(context: Context): CachedMidForecast? {
+        val prefs = context.weatherDataStore.data.first()
+        val tmFc = prefs[stringPreferencesKey(WeatherCacheKeys.MID_TM_FC)].orEmpty()
+        val regId = prefs[stringPreferencesKey(WeatherCacheKeys.MID_REG_ID)].orEmpty()
+        val raw = prefs[stringPreferencesKey(WeatherCacheKeys.MID_DAILY_RAW)].orEmpty()
+        if (tmFc.isBlank() || raw.isBlank()) return null
+
+        val list = raw.split(";;").mapNotNull { row ->
+            val parts = row.split("|")
+            if (parts.size < 5) return@mapNotNull null
+            DailyForecast(
+                dateLabel = parts[0],
+                minTemp = parts[1],
+                maxTemp = parts[2],
+                skyText = parts[3],
+                pop = parts[4],
+                humidity = parts.getOrElse(5) { "" }
+            )
+        }
+        return if (list.isNotEmpty()) CachedMidForecast(tmFc, regId, list) else null
+    }
+}
+
+data class CachedMidForecast(
+    val tmFc: String,
+    val regId: String,
+    val dailyList: List<DailyForecast>
+)
+
+
+
+fun expectedMidTmFc(
+    now: java.time.LocalDateTime = java.time.LocalDateTime.now(),
+    bufferMinutes: Long = 15
+): String {
+    val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd")
+    val effective = now.minusMinutes(bufferMinutes)
+    val dateStr = effective.format(fmt)
+
+    return when {
+        effective.hour >= 18 -> "${dateStr}1800"
+        effective.hour >= 6 -> "${dateStr}0600"
+        else -> "${effective.toLocalDate().minusDays(1).format(fmt)}1800"
+    }
+}
+
+fun isMidCacheValid(
+    cached: CachedMidForecast?,
+    expectedTmFc: String,
+    expectedRegId: String
+): Boolean {
+    if (cached == null || cached.dailyList.isEmpty()) return false
+    return cached.tmFc == expectedTmFc && cached.regId == expectedRegId
 }
